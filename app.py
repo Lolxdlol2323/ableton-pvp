@@ -381,8 +381,7 @@ class App:
         if msg:
             self.log(msg)
         self._bg(self.local_server)
-        if getattr(sys, 'frozen', False) and not os.environ.get('AMP_LOCAL'):
-            self._bg(self.self_update)
+        # Fork: the self-updater is off on purpose, this copy never replaces itself.
         if not os.environ.get('AMP_LOCAL'):
             self._bg(self.undo_keys)
             self._bg(self.friends_loop)
@@ -527,47 +526,6 @@ class App:
         Q.CFRunLoopAddSource(Q.CFRunLoopGetCurrent(), src, Q.kCFRunLoopCommonModes)
         Q.CGEventTapEnable(self._tap, True)
         Q.CFRunLoopRun()
-
-    # ---------- updates: the built app replaces itself with the newest GitHub build at startup ----------
-    def self_update(self):
-        exe = sys.executable
-        if WIN:
-            try:
-                os.remove(exe + '.old')  # left over from the last update
-            except OSError:
-                pass
-        plat = 'win' if WIN else 'mac'
-        try:
-            with urllib.request.urlopen(RELEASE + 'version-%s.txt' % plat, timeout=10, context=SSL_CTX) as r:
-                newest = int(r.read().decode().strip())
-        except Exception:
-            return  # offline or GitHub down: run this version
-        tried = os.path.join(APPDIR, 'update_tried.txt')
-        if newest <= APP_VERSION or (os.path.isfile(tried) and open(tried).read() == str(newest)):
-            return  # current, or that update already failed once: don't loop
-        open(tried, 'w').write(str(newest))
-        app_dir = os.path.abspath(os.path.join(exe, '..', '..', '..'))  # Mac: .../Ableton Multiplayer.app
-        if not WIN and '/AppTranslocation/' in app_dir:
-            return self.say('v%d is out. To update automatically, drag Ableton Multiplayer into Applications '
-                            'and open it from there.' % newest)
-        self.say('Updating to v%d...' % newest)
-        try:
-            if WIN:
-                download(RELEASE + 'Ableton.Multiplayer.exe', exe + '.new')
-                os.replace(exe, exe + '.old')  # Windows lets a running exe be renamed, not overwritten
-                os.replace(exe + '.new', exe)
-                # a fresh start, not a child of this one (whose unpacked files vanish when it exits)
-                subprocess.Popen([exe], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1'))
-            else:
-                tmp = tempfile.mkdtemp()
-                download(RELEASE + 'Ableton-Multiplayer-mac.zip', os.path.join(tmp, 'a.zip'))
-                subprocess.run(['ditto', '-x', '-k', os.path.join(tmp, 'a.zip'), tmp], check=True)
-                shutil.rmtree(app_dir)
-                shutil.move(os.path.join(tmp, 'Ableton Multiplayer.app'), app_dir)
-                subprocess.Popen(['open', '-n', app_dir])
-        except Exception as e:
-            return self.say('Could not update to v%d (%s). This version still works.' % (newest, e))
-        os._exit(0)
 
     # ---------- window ----------
     def _ui(self):
@@ -1148,7 +1106,7 @@ class App:
             self.log('%s is here (v%s).' % (m['name'], m.get('v', '?')))
             if m.get('v') != APP_VERSION:
                 self.say('%s has v%s, you have v%d. Both need the newest: close and reopen '
-                         'the app (it updates itself).' % (m['name'], m.get('v', '?'), APP_VERSION))
+                         'the same version of the app.' % (m['name'], m.get('v', '?'), APP_VERSION))
             if t == 'hello':
                 self.hello('hi')
             if self.role == 'host':

@@ -6,8 +6,8 @@ Two people in one Ableton set over the internet. You see each other's cursors, a
 
 - Download from https://github.com/maxvolkan/ableton-multiplayer/releases/latest:
   **Windows** `Ableton.Multiplayer.exe`; **Mac** `Ableton-Multiplayer-mac.zip`. On the Mac, unzip, drag the app into Applications, then right-click > Open the first time.
-- The app updates itself when you open it. Keep a single copy (on the Mac, in Applications).
-- Mac with Python instead: `git clone` this repo and double-click `run_mac.command` (it pulls updates every time).
+- This fork does not update itself. Both of you need the same version (on the Mac, keep one copy in Applications).
+- Mac with Python instead: `git clone` this repo and double-click `run_mac.command`.
 - One-time step in Ableton: Settings > Link, Tempo & MIDI > Control Surface > **AbletonMultiplayer** (restart Ableton first).
 - **Host:** open your set, press **Share my open set**, and send the code. **Friend:** paste the code and press **Join**.
 - **Friends:** your friend code is at the top of the FRIENDS list. Swap codes once and add each other. When a friend shares a set, their name lights up with a **Join** button. (While you share, your app posts the session code every 30 s to ntfy.sh, under your friend code, so only people with that code can find it.)
