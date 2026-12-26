@@ -26,13 +26,14 @@ import time
 import tkinter as tk
 import urllib.parse
 import urllib.request
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import certifi
 import ssl
 from websockets.sync.client import connect
 
 import relay
+import security
 
 try:
     import layout  # where tracks/panes are inside Ableton (screen-reader tree); without it cursors use window fractions
@@ -42,8 +43,8 @@ except Exception:
 WIN = sys.platform == 'win32'
 PORT = 39217        # Remote Script <-> this app
 RELAY_PORT = 39218  # host's built-in relay
-SCRIPT_VERSION = 15  # must match VERSION in the Remote Script
-APP_VERSION = 30    # bump on every push; shown in the app so both sides can tell they're current
+SCRIPT_VERSION = 16  # must match VERSION in the Remote Script
+APP_VERSION = 31    # bump on every push; shown in the app so both sides can tell they're current
 CHUNK = 512 * 1024
 HOME = os.path.expanduser('~')
 APPDIR = os.path.join(HOME, 'AbletonMultiplayer')
@@ -59,9 +60,14 @@ COLORS = [ACC, '#5ad1ff', '#ff6ad5', '#9dff6a']
 KEY = '#010203'                   # transparent colour for cursor windows
 CW, CH, TIPX, TIPY = 560, 230, 150, 70  # cursor window size and where the arrow tip sits in it
 SSL_CTX = ssl.create_default_context(cafile=certifi.where())
-RELEASE = 'https://github.com/maxvolkan/ableton-multiplayer/releases/download/latest/'
 NTFY = 'https://ntfy.sh/'  # friends' lobby: free public pub/sub; each app posts to 'amp-<its random friend code>'
-CODE_RE = r'^[a-z0-9]+(?:-[a-z0-9]+)+$'
+# cloudflared is pinned: exactly these files run, anything else is refused. To update, change version and checksums.
+CF_VERSION = '2026.10.4'
+CF_SHA256 = {
+    'cloudflared-windows-amd64.exe': '411b16d40c8d872243efeb52c550053d00af0a8a97fbb32e730fb8aba429eaa8',
+    'cloudflared-darwin-amd64.tgz': 'f11fbef4207d715892331917dafd437f032cf4b7137ed64dea3008338c1c613d',
+    'cloudflared-darwin-arm64.tgz': '68b6bc4080ac1330234db2a9002d07f98b000537a1bd531a687b660d4160fa7f',
+}
 ARROW = [0, 0, 0, 18, 4.6, 13.8, 7.8, 20.6, 10.6, 19.4, 7.6, 12.8, 13.4, 12.8]
 
 try:
@@ -176,20 +182,23 @@ def pretty_id(fid):
     return '-'.join(fid[i:i + 4] for i in range(0, len(fid), 4)).upper()
 
 
-def parse_presence(text):
-    """ntfy poll lines -> {friend id: newest {'code', 'set', 'name'}}. Anyone who knows a friend code can post to
-    its topic, so keep only well-formed tunnel codes (never a ws:// address pointing somewhere else)."""
-    out = {}
+def parse_presence(text, ids):
+    """ntfy poll lines -> {friend id: newest {'code', 'set', 'name'}}. Posts are encrypted with the friend code;
+    keep only well-formed session codes (never a ws:// address pointing somewhere else)."""
+    out, topics = {}, {security.lobby_topic(i): i for i in ids}
     for line in text.splitlines():
         try:
             ev = json.loads(line)
-            p = json.loads(ev['message']) if ev.get('event') == 'message' else None
-            if not (isinstance(p, dict) and ev['topic'].startswith('amp-')):
+            fid = topics.get(ev.get('topic'))
+            if ev.get('event') != 'message' or not fid:
+                continue
+            p = security.open_presence(fid, ev['message'])
+            if not isinstance(p, dict):
                 continue
             code = p.get('code')
-            out[ev['topic'][4:]] = {'code': code if isinstance(code, str) and re.match(CODE_RE, code) else None,
+            out[fid] = {'code': code if isinstance(code, str) and re.match(security.CODE_RE, code) else None,
                                     'set': str(p.get('set') or '')[:60], 'name': str(p.get('name') or '')[:30]}
-        except (ValueError, KeyError, TypeError):
+        except Exception:  # not encrypted with this friend code, or garbage
             pass
     return out
 
@@ -234,6 +243,22 @@ def open_file(path):
         subprocess.Popen(['open', path])
 
 
+TOKEN = None  # the Ableton script proves with this that it is ours (no other program can use the local port)
+
+
+def write_token(dst_dir):
+    global TOKEN
+    path = os.path.join(dst_dir, 'token.txt')
+    try:
+        TOKEN = open(path).read().strip() or None
+    except OSError:
+        TOKEN = None
+    if not TOKEN and os.path.isdir(dst_dir):
+        TOKEN = secrets.token_hex(16)
+        with open(path, 'w') as fh:
+            fh.write(TOKEN)
+
+
 def install_script():
     """Copy the Remote Script into Ableton's User Library. Returns a message, or None if already up to date."""
     src = os.path.join(HERE, 'remote_script', 'AbletonMultiplayer', '__init__.py')
@@ -241,9 +266,11 @@ def install_script():
         if os.path.isdir(lib):
             dst_dir = os.path.join(lib, 'Remote Scripts', 'AbletonMultiplayer')
             dst = os.path.join(dst_dir, '__init__.py')
+            write_token(dst_dir)
             if os.path.isfile(dst) and open(dst, 'rb').read() == open(src, 'rb').read():
                 return None
             os.makedirs(dst_dir, exist_ok=True)
+            write_token(dst_dir)
             shutil.copy(src, dst)
             return 'Installed the Ableton script. If Ableton is open, restart it.'
     return 'Could not find your Ableton User Library. Is Ableton installed?'
@@ -255,23 +282,36 @@ def download(url, path):
 
 
 def cloudflared():
-    exe = os.path.join(APPDIR, 'bin', 'cloudflared.exe' if WIN else 'cloudflared')
-    if os.path.isfile(exe):
-        return exe
+    arch = 'arm64' if platform.machine() == 'arm64' else 'amd64'
+    name = 'cloudflared-windows-amd64.exe' if WIN else 'cloudflared-darwin-%s.tgz' % arch
+    exe = cloudflared_path()
+    mark = exe + '.verified'
+    try:  # already downloaded, checked, and unchanged since
+        if open(mark).read() == '%s %s' % (CF_VERSION, security.sha256_file(exe)):
+            return exe
+    except OSError:
+        pass
     os.makedirs(os.path.dirname(exe), exist_ok=True)
-    base = 'https://github.com/cloudflare/cloudflared/releases/latest/download/'
+    got = exe + ('.part' if WIN else '.tgz')
+    download('https://github.com/cloudflare/cloudflared/releases/download/%s/%s' % (CF_VERSION, name), got)
+    if security.sha256_file(got) != CF_SHA256[name]:
+        os.remove(got)
+        raise RuntimeError('the connection helper does not match its checksum, not running it')
     if WIN:
-        download(base + 'cloudflared-windows-amd64.exe', exe + '.part')
-        os.replace(exe + '.part', exe)
+        os.replace(got, exe)
     else:
-        arch = 'arm64' if platform.machine() == 'arm64' else 'amd64'
-        tgz = exe + '.tgz'
-        download(base + 'cloudflared-darwin-%s.tgz' % arch, tgz)
+        tgz = got
         with tarfile.open(tgz) as tf:
             tf.extract('cloudflared', os.path.dirname(exe), filter='data')
         os.remove(tgz)
         os.chmod(exe, 0o755)
+    with open(mark, 'w') as fh:
+        fh.write('%s %s' % (CF_VERSION, security.sha256_file(exe)))
     return exe
+
+
+def cloudflared_path():
+    return os.path.join(APPDIR, 'bin', 'cloudflared.exe' if WIN else 'cloudflared')
 
 
 def resolve(host):
@@ -316,6 +356,10 @@ class App:
         self.sending = threading.Lock()  # one project transfer at a time
         self.role = None
         self.code = ''
+        self.box = None                  # encryption for this session
+        self.iid = secrets.token_hex(8)  # who I am in this session
+        self.approved = set()            # host: people I let in. joiner: people the host let in
+        self.refused, self.asking = set(), set()
         self.me = self.cfg.get('name') or os.environ.get('USERNAME') or os.environ.get('USER') or 'me'
         self.als = None
         self.projdir = None
@@ -909,18 +953,20 @@ class App:
             ids = list(self.cfg.get('friends', {}))
             if ids:
                 try:
-                    url = NTFY + ','.join('amp-' + i for i in ids) + '/json?poll=1&since=100s'
+                    url = NTFY + ','.join(security.lobby_topic(i) for i in ids) + '/json?poll=1&since=100s'
                     with urllib.request.urlopen(url, timeout=10, context=SSL_CTX) as r:
-                        self.presence = parse_presence(r.read().decode('utf-8', 'replace'))
+                        self.presence = parse_presence(r.read().decode('utf-8', 'replace'), ids)
                     self.ui(self.show_friends)
                 except Exception:
                     pass  # offline: keep what we had
             time.sleep(8)
 
     def announce(self, live=True):
-        body = json.dumps({'code': self.code if live else None, 'name': self.me,
-                           'set': os.path.splitext(os.path.basename(self.als or ''))[0]})
-        req = urllib.request.Request(NTFY + 'amp-' + self.my_id(), data=body.encode())
+        if not self.cfg.get('friends'):
+            return  # nobody in the list: nothing goes to the public lobby
+        body = security.seal_presence(self.my_id(), {'code': self.code if live else None, 'name': self.me,
+                                                     'set': os.path.splitext(os.path.basename(self.als or ''))[0]})
+        req = urllib.request.Request(NTFY + security.lobby_topic(self.my_id()), data=body.encode())
         urllib.request.urlopen(req, timeout=4, context=SSL_CTX).close()
 
     def announce_loop(self):
@@ -983,15 +1029,17 @@ class App:
 
     def host_thread(self):
         threading.Thread(target=lambda: asyncio.run(relay.main('127.0.0.1', RELAY_PORT)), daemon=True).start()
+        secret = security.new_secret()
+        self.box = security.Box(secret)
         if os.environ.get('AMP_LOCAL'):  # tests: skip the internet tunnel
-            code = 'ws://127.0.0.1:%d/s' % RELAY_PORT
+            code = 'ws://127.0.0.1:%d/s#%s' % (RELAY_PORT, secret)
         else:
             try:
-                if not os.path.isfile(os.path.join(APPDIR, 'bin', 'cloudflared.exe' if WIN else 'cloudflared')):
+                if not os.path.isfile(cloudflared_path()):
                     self.say('One-time setup: downloading the connection helper (about 50 MB)...')
                 else:
                     self.say('Opening a connection...')
-                code = self.open_tunnel()
+                code = '%s.%s' % (self.open_tunnel(), secret)
             except Exception as e:
                 return self.say('Could not open a connection to the internet: %s. Try again in a minute.' % e)
         self.code = code
@@ -1024,13 +1072,12 @@ class App:
         code = self.code_e.get().strip()
         if not code:
             return self.say('Paste the code your friend sent you first.')
-        if code.startswith(('ws://', 'wss://')):
-            url = code
-        else:
-            m = re.search(r'([a-z0-9]+(?:-[a-z0-9]+)+)', code.lower().replace(' ', '-'))
-            if not m:
-                return self.say("That doesn't look like a code. It's a few words joined by dashes.")
-            url = 'wss://%s.trycloudflare.com/s' % m.group(1)
+        parts = security.split_code(code)
+        if not parts:
+            return self.say("That doesn't look like a code. Copy the whole line your friend sent: "
+                            "words with dashes, a dot, then letters and numbers.")
+        url, secret = parts
+        self.box = security.Box(secret)
         self.role = 'join'
         self.code = code
         self.lock_start()
@@ -1039,11 +1086,17 @@ class App:
 
     # ---------- relay ----------
     def send(self, msg, block=True, data=None):
+        if self.role == 'host' and not self.approved and msg.get('t') not in ('hello', 'hi'):
+            return False  # nobody has been let in yet: nothing about your set goes out
+        msg = dict(msg, **{'from': self.iid})
         if data is None:
-            payload = json.dumps(msg)
+            payload = b'j' + json.dumps(msg).encode()
         else:  # file chunk: raw bytes after a small json header (base64 would add a third)
             head = json.dumps(msg).encode()
-            payload = len(head).to_bytes(4, 'big') + head + data
+            payload = b'f' + len(head).to_bytes(4, 'big') + head + data
+        if not self.box:
+            return False
+        payload = self.box.seal(payload)
         if not self.wslock.acquire(blocking=block):
             return False
         try:
@@ -1066,20 +1119,16 @@ class App:
         fails = 0
         while True:
             try:
-                with open_ws(url, max_size=None, open_timeout=30, ping_timeout=None) as ws:
+                with open_ws(url, max_size=security.MAX_MESSAGE, open_timeout=30, ping_timeout=None) as ws:
                     self.ws, fails = ws, 0
                     if self.role == 'join' and not self.got_project:
                         self.say('Connected. Waiting for the host...')
                     self.hello('hello')
                     for raw in ws:
                         try:
-                            if isinstance(raw, bytes):
-                                n = int.from_bytes(raw[:4], 'big')
-                                m = json.loads(raw[4:4 + n])
-                                m['data'] = raw[4 + n:]
-                            else:
-                                m = json.loads(raw)
-                            self.on_remote(m)
+                            m = self.unpack(raw)
+                            if m and self.admit(m):
+                                self.on_remote(m)
                         except Exception as e:
                             self.log('Skipped a message: %s' % e)
             except Exception as e:
@@ -1089,7 +1138,63 @@ class App:
             self.ws = None
             time.sleep(2)
 
+    def unpack(self, raw):
+        """A message from someone who has the code, or None for everything else."""
+        try:
+            raw = self.box.open(raw)
+        except Exception:
+            return None
+        if raw[:1] == b'f':
+            n = int.from_bytes(raw[1:5], 'big')
+            m = json.loads(raw[5:5 + n])
+            m['data'] = raw[5 + n:]
+        else:
+            m = json.loads(raw[1:])
+            m.pop('data', None)
+        return m
+
+    def admit(self, m):
+        """The host decides who gets in; the others follow the host's list."""
+        who, t = str(m.get('from')), m.get('t')
+        if who == self.iid:
+            return False
+        if self.role == 'host':
+            if who in self.approved:
+                return True
+            if t == 'hello' and who not in self.refused and who not in self.asking \
+                    and len(self.approved) < security.MAX_PEERS:
+                self.asking.add(who)
+                self.ui(self.ask_to_join, who, m)
+            return False
+        if t in ('hello', 'hi') and m.get('role') == 'host':
+            self.approved.add(who)
+        if who not in self.approved:
+            return False
+        if t == 'allow':
+            self.approved.update(str(i) for i in m.get('ids', []))
+            return False
+        return True
+
+    def confirm(self, name):
+        return messagebox.askyesno('Ableton Multiplayer', '%s wants to join your set.\n\nLet them in?' % name,
+                                   default='no', parent=self.root)
+
+    def ask_to_join(self, who, m):
+        ok = self.confirm(str(m.get('name'))[:30])
+        self.asking.discard(who)
+        if not ok:
+            self.refused.add(who)
+            return self.say('Did not let %s in.' % str(m.get('name'))[:30])
+        self.approved.add(who)
+        self._bg(self.welcome, m)
+
+    def welcome(self, m):
+        self.on_remote(m)
+        self.send({'t': 'allow', 'ids': sorted(self.approved)})
+
     def cursor(self, name):
+        if name not in self.cursors and len(self.cursors) >= security.MAX_PEERS:
+            name = next(iter(self.cursors))
         if name not in self.cursors:
             self.cursors[name] = {'x': .5, 'y': .5, 'sel': '', 'down': False, 'rdown': False, 'ripple': 0,
                                   'rripple': 0, 'win': None, 'seen': 0, 'press': None, 'drag': False,
@@ -1139,10 +1244,14 @@ class App:
             return
         elif t == 'begin':
             self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
+            os.makedirs(APPDIR, exist_ok=True)
+            if m['total'] > shutil.disk_usage(APPDIR).free:
+                self.projdir = None
+                return self.say('Not enough free disk space for this project.')
             self.recv_total, self.recv_done, self.recv_t0 = m['total'], 0, now
             self.say('Downloading the project from %s (%d MB)...' % (m['from'], m['total'] // 1_000_000))
             self.ui(self.prog.pack, fill='x', pady=6, after=self.say_lbl)
-        elif t == 'offer':
+        elif t == 'offer' and self.role == 'join':
             self.projdir = os.path.join(APPDIR, 'Sessions', safe_rel(m['name']))
             have = [r for r, h in m['files'].items()
                     if file_hash(os.path.join(self.projdir, safe_rel(r))) == h]
@@ -1179,11 +1288,13 @@ class App:
                     c['value'], c['value_t'] = infos[-1].split(' › ')[-1], now
             if self.ready and (m['ops'] or m['set']):
                 self.mark_dirty()
-                self.to_local({'ops': m['ops'], 'set': walk(m['set'], self.path_in)})
+                self.to_local({'ops': walk(m['ops'], security.drop_unc), 'set': walk(m['set'], self.path_in)})
         elif t == 'need_full' and self.role == 'host':
             self.to_local({'full': 'push'})
         elif t == 'err':
-            with open(os.path.join(APPDIR, 'friend_errors.log'), 'a', encoding='utf-8') as fh:
+            log = os.path.join(APPDIR, 'friend_errors.log')
+            with open(log, 'a' if not os.path.isfile(log) or os.path.getsize(log) < 5_000_000 else 'w',
+                      encoding='utf-8') as fh:
                 fh.write('%s from %s (v%s, %s)\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), m['name'],
                                                          m.get('v'), m.get('os'), m['tb']))
         elif t == 'mapped':
@@ -1212,6 +1323,13 @@ class App:
         rel = m['rel']
         if not self.projdir:
             return  # a sample sent before we have the project: the project download brings it
+        if not (security.may_arrive(rel, self.role) and 0 <= m['i'] < m['n'] <= security.MAX_FILE // CHUNK
+                and len(m['data']) <= CHUNK):
+            if m['i'] == 0:  # don't keep the whole project waiting for a file we will never take
+                self.log('Refused a file from the other side: %s' % rel)
+                self.done_files.add(rel)
+                self.check_proj()
+            return
         path = self.alias.get(rel) or os.path.join(self.projdir, safe_rel(rel))
         data = m['data'] if isinstance(m['data'], bytes) else base64.b64decode(m['data'])
         self.recv_done += len(data)
@@ -1290,6 +1408,8 @@ class App:
         return self.rels[path]
 
     def send_file(self, path, rel, progress=None):
+        if not security.may_travel(path):
+            return self.log('Not sending %s (not a Live project file).' % os.path.basename(path))
         size = os.path.getsize(path)
         n = max(1, -(-size // CHUNK))
         with open(path, 'rb') as fh:
@@ -1320,7 +1440,7 @@ class App:
         files, remap = {}, {}
         for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
             p = html.unescape(raw)
-            if p and os.path.isfile(p):
+            if p and os.path.isfile(p) and security.may_travel(p):
                 files[os.path.normpath(p)] = remap[raw] = self.rel_for(p)
         files[self.als] = os.path.basename(self.als)
         if os.path.isdir(os.path.join(self.projdir, 'Ableton Project Info')):  # a real Live project folder:
@@ -1328,7 +1448,7 @@ class App:
                 dirs[:] = [x for x in dirs if x not in ('Backup', '_saves') and not x.startswith('.')]
                 for n in names:
                     p = os.path.normpath(os.path.join(d, n))
-                    if not (n.startswith('.') or n in ('Icon\r', 'desktop.ini', 'Thumbs.db')) and p not in files:
+                    if not n.startswith('.') and security.may_travel(p) and p not in files:
                         files[p] = self.rel_for(p)
         self.have_evt.clear()  # ask what they already have from an earlier session, so only what's new is sent
         self.send({'t': 'offer', 'name': os.path.basename(self.projdir),
@@ -1367,7 +1487,7 @@ class App:
         remap = {}
         for raw in set(re.findall(r'<Path Value="([^"]*)"', xml)):
             p = html.unescape(raw)
-            if p and os.path.isfile(p):
+            if p and os.path.isfile(p) and security.may_travel(p):
                 remap[raw] = rel = self.rel_for(p)
                 if rel not in self.shared and rel not in self.peer_files:
                     self.send_file(p, rel)  # a sample they don't have yet
@@ -1387,7 +1507,8 @@ class App:
         self.load_row.pack_forget()
         if not (m and self.als):
             return
-        xml = gzip.open(os.path.join(self.projdir, safe_rel(m['als']))).read().decode('utf-8')
+        xml = security.read_limited(gzip.open(os.path.join(self.projdir, safe_rel(m['als'])))).decode('utf-8')
+        xml = re.sub(r'<Path Value="(?:\\\\|//)[^"]*"', '<Path Value=""', xml)  # no paths to other computers
         for raw, rel in m['map'].items():  # their sample paths -> ours (our originals, or our copies)
             local = self.path_in('@proj/' + rel).replace('\\', '/')
             xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
@@ -1451,7 +1572,8 @@ class App:
         als = os.path.join(self.projdir, safe_rel(m['als']))
         if not als.endswith('.als'):
             raise ValueError('not an .als')
-        xml = gzip.open(als).read().decode('utf-8')
+        xml = security.read_limited(gzip.open(als)).decode('utf-8')
+        xml = re.sub(r'<Path Value="(?:\\\\|//)[^"]*"', '<Path Value=""', xml)  # no paths to other computers
         for raw, rel in m['map'].items():  # point sample paths at our downloaded copies
             local = (self.alias.get(rel) or os.path.join(self.projdir, safe_rel(rel))).replace('\\', '/')
             xml = xml.replace('<Path Value="%s"' % raw, '<Path Value="%s"' % html.escape(local))
@@ -1465,7 +1587,7 @@ class App:
 
     def path_out(self, s):
         """Local absolute sample path -> '@proj/rel', shipping the file to the friend if they lack it."""
-        if not (os.path.isabs(s) and os.path.isfile(s)):
+        if not (os.path.isabs(s) and os.path.isfile(s) and security.may_travel(s)):
             return s
         rel = self.rel_for(s)
         if rel not in self.shared:
@@ -1478,7 +1600,7 @@ class App:
 
     def path_in(self, s):
         if not s.startswith('@proj/'):
-            return s
+            return security.drop_unc(s)
         rel = s[6:]
         for local, r in self.rels.items():  # a sample I sent them: use my original, wherever it lives
             if r == rel and os.path.isfile(local):
@@ -1502,18 +1624,34 @@ class App:
         srv.listen(1)
         while True:
             conn, _ = srv.accept()
-            self.conns.append(conn)
-            self.local, self.local_t, self.script_ver = conn, time.time(), None
-            self.my_undo, self.last_author = [], None  # a (re)loaded set starts with an empty undo list in Ableton
-            if self.wait_reload:
-                self.ready, self.wait_reload = True, None
-                self.say("You're in! Everything you both change now syncs.")
-                self.send({'t': 'need_full'})  # pick up the host's unsaved tweaks
             self._bg(self.local_reader, conn)
+
+    def adopt(self, conn):
+        self.conns.append(conn)
+        self.local, self.local_t, self.script_ver = conn, time.time(), None
+        self.my_undo, self.last_author = [], None  # a (re)loaded set starts with an empty undo list in Ableton
+        if self.wait_reload:
+            self.ready, self.wait_reload = True, None
+            self.say("You're in! Everything you both change now syncs.")
+            self.send({'t': 'need_full'})  # pick up the host's unsaved tweaks
 
     def local_reader(self, conn):
         try:
-            for line in conn.makefile('rb'):
+            lines = conn.makefile('rb')
+            if not os.environ.get('AMP_LOCAL'):  # first line must carry the token the app gave our script
+                try:
+                    first = json.loads(lines.readline(1_000_000))
+                    ok = bool(TOKEN) and secrets.compare_digest(str(first.get('token')), TOKEN)
+                except Exception:
+                    ok = False
+                if not ok:
+                    self.log('Refused a local connection. If it was Ableton: restart Ableton once.')
+                    return conn.close()
+                self.adopt(conn)
+                self.from_ableton(first)
+            else:
+                self.adopt(conn)
+            for line in lines:
                 try:
                     self.from_ableton(json.loads(line))
                 except Exception as e:  # one odd message must not cut Ableton off

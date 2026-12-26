@@ -4,17 +4,17 @@ Two people in one Ableton set over the internet. You see each other's cursors, a
 
 ## Using it
 
-- Download from https://github.com/maxvolkan/ableton-multiplayer/releases/latest:
+- Download from https://github.com/Lolxdlol2323/ableton-pvp/releases/latest:
   **Windows** `Ableton.Multiplayer.exe`; **Mac** `Ableton-Multiplayer-mac.zip`. On the Mac, unzip, drag the app into Applications, then right-click > Open the first time.
 - This fork does not update itself. Both of you need the same version (on the Mac, keep one copy in Applications).
 - Mac with Python instead: `git clone` this repo and double-click `run_mac.command`.
 - One-time step in Ableton: Settings > Link, Tempo & MIDI > Control Surface > **AbletonMultiplayer** (restart Ableton first).
-- **Host:** open your set, press **Share my open set**, and send the code. **Friend:** paste the code and press **Join**.
-- **Friends:** your friend code is at the top of the FRIENDS list. Swap codes once and add each other. When a friend shares a set, their name lights up with a **Join** button. (While you share, your app posts the session code every 30 s to ntfy.sh, under your friend code, so only people with that code can find it.)
+- **Host:** open your set, press **Share my open set**, send the whole code and click **Yes** when your friend asks to join. **Friend:** paste the code and press **Join**.
+- **Friends:** your friend code is at the top of the FRIENDS list. Swap codes once and add each other. When a friend shares a set, their name lights up with a **Join** button. (Only if your friends list is not empty, your app posts the session code to ntfy.sh every 30 s while you share, encrypted with your friend code.)
 
 ## Testing alone
 
-Ableton can only run once per computer. So: press Share, then in a terminal run `python fake_friend.py <code>`. Run it with no code to go through your own computer only.
+Ableton can only run once per computer. So: press Share, then in a terminal run `python fake_friend.py <code>`. Click **Yes** when it asks to join.
 A fake cursor glides around Ableton, clicks, and drags real knobs. Everything you change prints in that terminal.
 
 ## Files
@@ -24,6 +24,13 @@ A fake cursor glides around Ableton, clicks, and drags real knobs. Everything yo
 - `relay.py` is the message relay the host runs inside the app.
 - `test_sync.py` is an end-to-end check that runs without Ableton.
 - `build.bat` builds the Windows .exe locally. GitHub Actions builds both versions on every push.
+
+## Security
+
+- The code is the key: everything between you is encrypted with it (also from Cloudflare). Send it privately. Whoever has it can see the session.
+- Only Live project files travel (audio, MIDI, sets, presets, devices). Your set is never replaced without LOAD THEIR SAVE.
+- The connection helper (cloudflared) is pinned to one version and checked against its checksum.
+- Still true: someone you let in can change your set, and a set can contain Max for Live devices. Only join people you trust.
 
 ## What syncs
 

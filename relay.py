@@ -39,7 +39,8 @@ def health(conn, request):
 
 async def main(host='0.0.0.0', port=None):
     port = port or int(os.environ.get('PORT', 8765))
-    async with serve(handler, host, port, max_size=None, process_request=health,
+    async with serve(handler, host, port, max_size=32 * 1024 * 1024, process_request=health,
+                     origins=[None],  # apps send no Origin header; a web page in a browser always does
                      ping_interval=None) as server:  # big transfers queue pings behind megabytes; don't drop anyone
         print('relay on port', port)
         await server.serve_forever()

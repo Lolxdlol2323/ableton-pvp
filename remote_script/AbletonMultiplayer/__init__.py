@@ -5,6 +5,7 @@
 #           {"missing": ["Serum", ...]}                                (plugins used here but not installed)
 # From app: {"ops": [...], "set": {...}}  or  {"full": "push"|"digest"}
 import json
+import os
 import socket
 import re
 import time
@@ -13,7 +14,7 @@ import Live
 from _Framework.ControlSurface import ControlSurface
 
 PORT = 39217
-VERSION = 15  # app tells the user to restart Ableton when this doesn't match
+VERSION = 16  # app tells the user to restart Ableton when this doesn't match
 BIG = 1e6  # time span used to grab "all" notes of a clip
 MISSING = object()
 NOT_HERE = ' (not installed)'  # placeholder rack standing in for a friend's plugin we don't have
@@ -98,6 +99,15 @@ def write_props(obj, vals):
             setattr(obj, n, values[v] if values else v)
         except Exception:
             pass  # read-only here, or not in this Live version
+
+
+def token():
+    """Written next to this script by the app: proves to the app that this is really its script."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'token.txt')) as fh:
+            return fh.read().strip()
+    except OSError:
+        return ''
 
 
 def caps():
@@ -985,7 +995,7 @@ class Multiplayer(ControlSurface):
                 s.setblocking(False)
                 self._sock = s
                 self.log_message('AbletonMultiplayer: connected to helper app')
-                self._send({'hello': VERSION, 'caps': caps()})
+                self._send({'hello': VERSION, 'token': token(), 'caps': caps()})
                 self._report_missing()
             except Exception:
                 return []

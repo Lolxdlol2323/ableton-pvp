@@ -8,11 +8,15 @@ import sys
 import threading
 import time
 
+import security
 from app import open_ws  # same connect logic as the real app (DNS fallback)
 
 sys.stdout.reconfigure(line_buffering=True)
 arg = sys.argv[1] if len(sys.argv) > 1 else ''
-url = 'wss://%s.trycloudflare.com/s' % arg if arg else 'ws://127.0.0.1:39218/s'
+parts = security.split_code(arg)
+if not parts:
+    sys.exit('usage: python fake_friend.py <the whole session code>')
+url, box = parts[0], security.Box(parts[1])
 me = 'Fake Friend'
 state, info, ranges = {}, {}, {}
 lock = threading.Lock()
@@ -22,16 +26,17 @@ def ease(p):  # ease-in-out cubic
     return 4 * p ** 3 if p < .5 else 1 - (-2 * p + 2) ** 3 / 2
 
 
-with open_ws(url, max_size=None, ping_timeout=None) as ws:
+with open_ws(url, max_size=security.MAX_MESSAGE, ping_timeout=None) as ws:
     def send(**m):
         with lock:
-            ws.send(json.dumps(m))
+            ws.send(box.seal(b'j' + json.dumps(dict(m, **{'from': 'fake-friend'})).encode()))
 
     def listen():
         for raw in ws:
-            if isinstance(raw, bytes):  # file chunks: not interesting to a fake friend
+            raw = box.open(raw)
+            if raw[:1] != b'j':  # file chunks: not interesting to a fake friend
                 continue
-            m = json.loads(raw)
+            m = json.loads(raw[1:])
             if m['t'] == 'live':
                 state.update(m['set'])
                 info.update(m.get('info', {}))
@@ -41,10 +46,10 @@ with open_ws(url, max_size=None, ping_timeout=None) as ws:
 
     threading.Thread(target=listen, daemon=True).start()
     send(t='hello', role='join', name=me, have=True, v=__import__('app').APP_VERSION)
-    send(t='need_full')
     print('connected to', url, '- waiting for your set...')
-    while not ranges:
-        time.sleep(0.2)
+    while not ranges:  # asked again until the host has clicked "let them in"
+        send(t='need_full')
+        time.sleep(2)
     print('got your set: %d knobs. Watch Ableton!' % len(ranges))
 
     x, y = 0.5, 0.5

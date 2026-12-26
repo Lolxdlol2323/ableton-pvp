@@ -11,6 +11,7 @@ import tkinter as tk
 
 os.environ['AMP_LOCAL'] = '1'
 import app  # noqa: E402
+import security  # noqa: E402
 import layout  # noqa: E402
 
 assert app.safe_rel('C:/x') == os.path.join('C_', 'x')  # a drive name becomes a plain folder inside the project
@@ -23,6 +24,7 @@ for bad in ('../x', 'a/../../x', '/etc/passwd', '\\\\srv\\x'):
 
 tmp = tempfile.mkdtemp()
 app.LIBS = []  # don't install into the real Ableton library
+app.App.confirm = lambda self, name: True  # nobody here to click "let them in"
 app.ableton_window = lambda: (None, None)  # nor look at the real Ableton window
 app.PORT = 39299  # the real app may be running and holding the normal ports:
 app.RELAY_PORT = 39297  # never talk to its relay
@@ -70,7 +72,10 @@ def flaky_chunk(m, now):
 
 
 joiner.receive_chunk = flaky_chunk
-joiner.code_e.insert(0, 'ws://127.0.0.1:%d/s' % app.RELAY_PORT)
+wait_code = time.time() + 10
+while not host.code and time.time() < wait_code:
+    time.sleep(0.05)
+joiner.code_e.insert(0, host.code)
 joiner.start_join()
 
 
@@ -101,19 +106,26 @@ assert not os.path.exists(os.path.join(joiner.projdir, '.DS_Store'))
 assert app.safe_rel('Samples/a?b:c.wav') == os.path.join('Samples', 'a_b_c.wav')
 joiner.receive_chunk({'rel': 'Samples/what?.wav', 'i': 0, 'n': 1, 'data': b'q'}, time.time())
 assert open(os.path.join(joiner.projdir, 'Samples', 'what_.wav'), 'rb').read() == b'q'
-joiner.got_project, joiner.pending_proj = False, {'als': 'Song.als', 'map': {}, 'files': ['Song.als', 'f/x']}
+joiner.got_project, joiner.pending_proj = False, {'als': 'Song.als', 'map': {}, 'files': ['Song.als', 'f/x.wav']}
 open(os.path.join(joiner.projdir, 'f'), 'w').close()  # a file where the folder 'f' should be: can't write f/x
-joiner.receive_chunk({'rel': 'f/x', 'i': 0, 'n': 2, 'data': b'x'}, time.time())
+joiner.pending_proj['files'] = ['Song.als', 'f/x.wav']
+joiner.receive_chunk({'rel': 'f/x.wav', 'i': 0, 'n': 2, 'data': b'x'}, time.time())
 assert len(opened) == 2, 'project held back by an unwritable file'
 opened.pop()
 # Friends: presence keeps the newest post per friend, drops anything that isn't a plain tunnel code.
-msgs = [{'event': 'open'}, {'event': 'message', 'topic': 'amp-aaaaaaaaaaaa', 'message': json.dumps({'code': 'a-b-c', 'set': 'Song'})},
-        {'event': 'message', 'topic': 'amp-bbbbbbbbbbbb', 'message': json.dumps({'code': 'ws://evil.example/s'})},
-        {'event': 'message', 'topic': 'amp-cccccccccccc', 'message': json.dumps({'code': 'x-y'})},
-        {'event': 'message', 'topic': 'amp-cccccccccccc', 'message': json.dumps({'code': None})},
-        {'event': 'message', 'topic': 'amp-dddddddddddd', 'message': 'not json'}]
-pres = app.parse_presence('\n'.join(json.dumps(m) for m in msgs))
-assert pres['aaaaaaaaaaaa']['code'] == 'a-b-c' and pres['aaaaaaaaaaaa']['set'] == 'Song', pres
+good = 'a-b-c.' + 'a' * 26
+ids = [c * 12 for c in 'abcd']
+
+
+def post(fid, info):
+    return {'event': 'message', 'topic': security.lobby_topic(fid), 'message': security.seal_presence(fid, info)}
+
+
+msgs = [{'event': 'open'}, post(ids[0], {'code': good, 'set': 'Song'}), post(ids[1], {'code': 'ws://evil.example/s'}),
+        post(ids[2], {'code': good}), post(ids[2], {'code': None}),
+        {'event': 'message', 'topic': security.lobby_topic(ids[3]), 'message': json.dumps({'code': good})}]  # unsigned
+pres = app.parse_presence('\n'.join(json.dumps(m) for m in msgs), ids)
+assert pres['aaaaaaaaaaaa']['code'] == good and pres['aaaaaaaaaaaa']['set'] == 'Song', pres
 assert pres['bbbbbbbbbbbb']['code'] is None and pres['cccccccccccc']['code'] is None, pres
 assert 'dddddddddddd' not in pres
 fr = app.App(root)
@@ -276,7 +288,7 @@ j2 = app.App(root)
 got, real2 = [], j2.receive_chunk
 j2.receive_chunk = lambda m, now: (got.append(m['rel']), real2(m, now))
 opened.clear()
-j2.code_e.insert(0, 'ws://127.0.0.1:%d/s' % app.RELAY_PORT)
+j2.code_e.insert(0, host.code)
 j2.start_join()
 # The host's set changed since its last save (live edits): it asks to save first, so the friend gets those edits.
 wait(lambda: 'SAVE YOUR SET' in host.say_lbl.cget('text'), 'host asked to save')
@@ -316,4 +328,24 @@ host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.8]}, 'info': {}})
 assert host.on_undo_key() is False and host.my_undo == []  # mine on top: Ableton undoes it
 host.from_ableton({'ops': [], 'set': {'t0.vol': ['Volume', 0.5]}, 'info': {}})  # ...which Live reports back
 assert host.my_undo == [] and host.vals['t0.vol'] == ['Volume', 0.5]
+
+# ---------- security ----------
+assert security.may_travel(kick) and not security.may_travel(os.path.join(tmp, 'passwords.txt'))
+assert not security.may_travel('\\\\server\\share\\a.wav')
+assert not security.may_arrive('Samples/x.py', 'host') and not security.may_arrive('User Library/Remote Scripts/a.wav', 'join')
+assert not security.may_arrive('Song.als', 'host') and security.may_arrive('_saves/Song.als', 'host')
+assert security.may_arrive('Song.als', 'join')
+secret_file = os.path.join(tmp, 'passwords.txt')
+open(secret_file, 'w').write('secret')
+assert host.path_out(secret_file) == secret_file  # a path to a document stays text: nothing is sent
+host.receive_chunk({'rel': 'evil.py', 'i': 0, 'n': 1, 'data': b'x'}, time.time())
+assert not os.path.exists(os.path.join(host.projdir, 'evil.py'))
+# Without the code nothing gets in; with the code but without the host's OK nothing gets in either.
+assert host.unpack(b'{"t": "need_full"}') is None
+assert host.unpack(security.Box(security.new_secret()).seal(b'j{"t": "need_full"}')) is None
+assert not host.admit({'t': 'need_full', 'from': 'stranger'})
+host.confirm = lambda name: False
+host.admit({'t': 'hello', 'from': 'stranger', 'name': 'X', 'role': 'join'})
+wait(lambda: 'stranger' in host.refused, 'host says no')
+assert not host.admit({'t': 'need_full', 'from': 'stranger'})
 print('ok')
